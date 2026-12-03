@@ -21,29 +21,18 @@ use Psr\Http\Message\ServerRequestInterface;
 final class ContentFactory {
 
 	/**
-	 * Server variables to exclude from spam checks.
+	 * Non-HTTP server variables sent to Akismet, alongside every HTTP_* header.
 	 *
-	 * The Akismet API benefits from receiving as much server environment data
-	 * as possible. Rather than an allowlist, we exclude only sensitive values
-	 * that should never be sent — matching the approach used by the WP plugin.
+	 * An allowlist (the same rule the WP plugin uses) keeps environment values
+	 * that frameworks load into $_SERVER, such as DB_PASSWORD, out of the request.
+	 * Content drops credential and IP-override headers on every path.
 	 *
 	 * @var array<string, true>
 	 */
-	private const SERVER_VARS_TO_EXCLUDE = [
-		'HTTP_COOKIE'  => true,
-		'HTTP_COOKIE2' => true,
-		'PHP_AUTH_PW'  => true,
-	];
-
-	/**
-	 * Proxy headers to check for the real client IP (after X-Forwarded-For).
-	 *
-	 * @var array<string>
-	 */
-	private const PROXY_HEADERS = [
-		'X-Real-IP',
-		'CF-Connecting-IP',
-		'True-Client-IP',
+	private const SERVER_VARIABLE_KEYS = [
+		'REMOTE_ADDR'  => true,
+		'REQUEST_URI'  => true,
+		'DOCUMENT_URI' => true,
 	];
 
 	/**
@@ -65,11 +54,15 @@ final class ContentFactory {
 	 * @param string|null              $honeypotFieldValue Value of honeypot field.
 	 * @param string|null              $context            The context or location of the content.
 	 * @param string|null              $callback            Webhook URL for verdict update callbacks.
-	 * @param array<string>           $trustedProxies     List of trusted proxy IPs. Use ['*'] to trust all proxies.
+	 * @param array<string>           $trustedProxies     Trusted proxy IPs or CIDR ranges (e.g. '10.0.1.0/24'); '*' trusts only
+	 *                                                      the connecting peer. See "Trusted Proxies" in the README.
 	 * @param string|null              $blogLang           Languages in use on the site.
 	 * @param array<int, string>       $contextValues      Context values to send as repeated comment_context[] fields.
 	 * @param bool                     $classify           Request extended classification metadata from the API.
 	 * @param string|null              $blogCharset        Character encoding for comment_* form values.
+	 * @param string|null              $userIp             Client IP you already resolved, e.g. from your framework's
+	 *                                                      getClientIp(). When non-empty, $trustedProxies isn't read.
+	 * @throws ValidationException If the client IP is invalid, or a trustedProxies entry is (when $userIp is empty).
 	 */
 	public static function fromRequest(
 		ServerRequestInterface $request,
@@ -91,12 +84,15 @@ final class ContentFactory {
 		array $contextValues = [],
 		bool $classify = false,
 		?string $blogCharset = null,
+		?string $userIp = null,
 	): Content {
 		/** @var array<string, mixed> $serverParams */
 		$serverParams = $request->getServerParams();
 
-		// Extract IP address (only consult forwarded headers when behind trusted proxies)
-		$userIp = self::extractIpAddress( $request, $serverParams, $trustedProxies );
+		// Empty counts as unset so a missing header, e.g. getHeaderLine( 'CF-Connecting-IP' ), falls back.
+		if ( $userIp === null || $userIp === '' ) {
+			$userIp = self::extractIpAddress( $request, $serverParams, $trustedProxies );
+		}
 
 		// Extract user agent
 		$userAgentHeader = $request->getHeaderLine( 'User-Agent' );
@@ -339,48 +335,192 @@ final class ContentFactory {
 	/**
 	 * Extract the client IP address from the request.
 	 *
-	 * Uses REMOTE_ADDR by default. Only consults forwarded headers when the
-	 * direct client (REMOTE_ADDR) is in the trusted proxies list.
+	 * Each proxy appends the address that connected to it, so entries added by
+	 * your own proxies sit at the right and anything left of the first untrusted
+	 * hop may be forged. X-Forwarded-For is read only when REMOTE_ADDR is trusted;
+	 * the walk goes right to left and returns the first hop that isn't a trusted
+	 * proxy. Single-value headers such as X-Real-IP are ignored: they carry no
+	 * chain, so a proxy that doesn't set them passes the visitor's value through.
 	 *
 	 * @param ServerRequestInterface $request        The HTTP request.
 	 * @param array<string, mixed>   $serverParams   Server parameters.
-	 * @param array<string>          $trustedProxies List of trusted proxy IPs, or ['*'] for wildcard.
+	 * @param array<mixed>           $trustedProxies Trusted proxy IPs or CIDR ranges, or '*' for the connecting peer.
 	 * @return string The client IP address.
+	 * @throws ValidationException If a trustedProxies entry is invalid.
 	 */
 	private static function extractIpAddress(
 		ServerRequestInterface $request,
 		array $serverParams,
 		array $trustedProxies,
 	): string {
+		$ranges     = self::parseTrustedProxies( $trustedProxies );
 		$remoteAddr = $serverParams['REMOTE_ADDR'] ?? '';
 		$remoteAddr = is_string( $remoteAddr ) ? $remoteAddr : '';
+		$peer       = self::normalizeIp( $remoteAddr );
 
-		// Only consult forwarded headers when REMOTE_ADDR is a trusted proxy.
-		$isTrusted = in_array( '*', $trustedProxies, true )
-			|| in_array( $remoteAddr, $trustedProxies, true );
-
-		if ( $isTrusted ) {
-			// Check X-Forwarded-For header (may contain multiple IPs)
-			$forwardedFor = $request->getHeaderLine( 'X-Forwarded-For' );
-			if ( $forwardedFor !== '' ) {
-				$ips = array_map( 'trim', explode( ',', $forwardedFor ) );
-				return $ips[0];
-			}
-
-			// Check other common proxy headers
-			foreach ( self::PROXY_HEADERS as $header ) {
-				$ip = $request->getHeaderLine( $header );
-				if ( $ip !== '' ) {
-					return $ip;
-				}
-			}
+		// Without a usable peer there is no proxy to trust; Content rejects the raw value.
+		if ( $peer === null ) {
+			return $remoteAddr;
 		}
 
-		return $remoteAddr;
+		if ( ! in_array( '*', $trustedProxies, true ) && ! self::isTrusted( $peer, $ranges ) ) {
+			return $peer;
+		}
+
+		// When every hop is trusted, the leftmost one is the closest to the client.
+		$closestTrusted = $peer;
+		$hops           = explode( ',', $request->getHeaderLine( 'X-Forwarded-For' ) );
+
+		foreach ( array_reverse( $hops ) as $hop ) {
+			$ip = self::normalizeIp( $hop );
+			if ( $ip === null ) {
+				continue;
+			}
+			if ( ! self::isTrusted( $ip, $ranges ) ) {
+				return $ip;
+			}
+			$closestTrusted = $ip;
+		}
+
+		return $closestTrusted;
 	}
 
 	/**
-	 * Extract relevant server variables for Akismet.
+	 * Parse trusted proxy entries into masked network addresses and their masks.
+	 * '*' is skipped; extractIpAddress() handles it.
+	 *
+	 * @param array<mixed> $entries IPs or CIDR ranges.
+	 * @return list<array{string, string}> Packed network address (already masked) and mask for each entry.
+	 * @throws ValidationException If an entry isn't an IP or a valid CIDR range.
+	 */
+	private static function parseTrustedProxies( array $entries ): array {
+		$ranges = [];
+
+		foreach ( $entries as $entry ) {
+			if ( $entry === '*' ) {
+				continue;
+			}
+			if ( ! is_string( $entry ) ) {
+				throw ValidationException::invalidValue(
+					'trustedProxies',
+					sprintf( 'expected string, got %s', get_debug_type( $entry ) )
+				);
+			}
+
+			$parts   = explode( '/', $entry, 2 );
+			$address = $parts[0];
+			$prefix  = $parts[1] ?? null;
+			$network = self::packIp( $address );
+			if ( $network === null ) {
+				throw self::invalidTrustedProxy( $entry );
+			}
+
+			$bits = strlen( $network ) * 8;
+			if ( $prefix !== null ) {
+				// packIp() stores ::ffff:a.b.c.d as IPv4, so drop the 96-bit ::ffff:0:0 head from its prefix.
+				$offset  = $bits === 32 && str_contains( $address, ':' ) ? 96 : 0;
+				$maxBits = $bits;
+				$bits    = ctype_digit( $prefix ) ? (int) $prefix - $offset : -1;
+				if ( $bits < 0 || $bits > $maxBits ) {
+					throw self::invalidTrustedProxy( $entry );
+				}
+			}
+
+			$mask = str_repeat( "\xff", intdiv( $bits, 8 ) );
+			if ( $bits % 8 !== 0 ) {
+				$mask .= chr( ( 0xFF << ( 8 - $bits % 8 ) ) & 0xFF );
+			}
+			$mask = str_pad( $mask, strlen( $network ), "\0" );
+
+			$ranges[] = [ $network & $mask, $mask ];
+		}
+
+		return $ranges;
+	}
+
+	/**
+	 * @param string $entry The rejected trustedProxies entry.
+	 */
+	private static function invalidTrustedProxy( string $entry ): ValidationException {
+		return ValidationException::invalidValue(
+			'trustedProxies',
+			sprintf( '"%s" is not an IP address or CIDR range', $entry )
+		);
+	}
+
+	/**
+	 * Whether an IP falls inside any of the trusted ranges.
+	 *
+	 * @param string                      $ip     The IP to check.
+	 * @param list<array{string, string}> $ranges Masked network address and mask pairs.
+	 */
+	private static function isTrusted( string $ip, array $ranges ): bool {
+		$packed = self::packIp( $ip );
+		if ( $packed === null ) {
+			return false;
+		}
+
+		foreach ( $ranges as [ $network, $mask ] ) {
+			// String & truncates to the shorter operand, so the length check keeps IPv4 and IPv6 apart.
+			if ( strlen( $packed ) === strlen( $mask ) && ( $packed & $mask ) === $network ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Pack an IP into binary form. IPv4-mapped IPv6 addresses (::ffff:a.b.c.d),
+	 * which dual-stack servers report in REMOTE_ADDR, pack as IPv4 so they match
+	 * IPv4 ranges.
+	 *
+	 * @param string $ip The IP address.
+	 * @return string|null Packed address, or null if the input isn't an IP.
+	 */
+	private static function packIp( string $ip ): ?string {
+		$packed = filter_var( $ip, FILTER_VALIDATE_IP ) === false ? false : inet_pton( $ip );
+		if ( $packed === false ) {
+			return null;
+		}
+
+		if ( strlen( $packed ) === 16 && str_starts_with( $packed, str_repeat( "\0", 10 ) . "\xff\xff" ) ) {
+			return substr( $packed, 12 );
+		}
+
+		return $packed;
+	}
+
+	/**
+	 * Normalize an address from REMOTE_ADDR or one X-Forwarded-For entry: strip
+	 * any port and convert IPv4-mapped addresses to IPv4.
+	 *
+	 * @param string $address e.g. "203.0.113.9", "203.0.113.9:4711", or "[2001:db8::1]:443".
+	 * @return string|null The IP, or null if the input isn't one.
+	 */
+	private static function normalizeIp( string $address ): ?string {
+		$address = trim( $address );
+
+		if ( str_starts_with( $address, '[' ) ) {
+			$end     = strpos( $address, ']' );
+			$address = $end === false ? '' : substr( $address, 1, $end - 1 );
+		} elseif ( substr_count( $address, ':' ) === 1 ) {
+			$address = explode( ':', $address, 2 )[0];
+		}
+
+		$packed = self::packIp( $address );
+		if ( $packed === null ) {
+			return null;
+		}
+
+		$ip = inet_ntop( $packed );
+		return $ip === false ? null : $ip;
+	}
+
+	/**
+	 * Extract the server variables the SDK sends: HTTP_* headers and the keys in
+	 * SERVER_VARIABLE_KEYS. REQUEST_URI is the path being posted to, so its
+	 * query string and fragment are dropped along with anything they carry.
 	 *
 	 * @param array<string, mixed> $serverParams Server parameters.
 	 * @return array<string, string> Filtered server variables.
@@ -389,7 +529,13 @@ final class ContentFactory {
 		$variables = [];
 
 		foreach ( $serverParams as $key => $value ) {
-			if ( is_string( $value ) && ! isset( self::SERVER_VARS_TO_EXCLUDE[ $key ] ) ) {
+			if ( ! is_string( $value ) ) {
+				continue;
+			}
+			if ( $key === 'REQUEST_URI' ) {
+				$value = substr( $value, 0, strcspn( $value, '?#' ) );
+			}
+			if ( str_starts_with( $key, 'HTTP_' ) || isset( self::SERVER_VARIABLE_KEYS[ $key ] ) ) {
 				$variables[ $key ] = $value;
 			}
 		}

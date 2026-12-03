@@ -124,23 +124,30 @@ $content = ContentFactory::fromRequest(
 
 ### Trusted Proxies
 
-By default, `ContentFactory::fromRequest()` uses `REMOTE_ADDR` as the client IP. If your application runs behind a reverse proxy or load balancer, pass the proxy IPs to trust forwarded headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`):
+By default, `ContentFactory::fromRequest()` uses `REMOTE_ADDR` as the client IP. Behind a reverse proxy or load balancer, list your proxies' IPs or CIDR ranges. When the request comes from a trusted proxy, the SDK walks `X-Forwarded-For` from the right and uses the first entry that isn't a trusted proxy, so a visitor can't spoof their IP by sending the header themselves. This relies on every proxy you list appending the address it saw to `X-Forwarded-For` (or replacing the header), so only list proxies you control, and keep ranges as narrow as your proxy subnet:
 
 ```php
-// Trust specific proxy IPs
 $content = ContentFactory::fromRequest(
     request: $psr7Request,
     body: $formData['message'],
-    trustedProxies: ['10.0.0.1', '10.0.0.2'],
-);
-
-// Trust all proxies (use only in controlled environments)
-$content = ContentFactory::fromRequest(
-    request: $psr7Request,
-    body: $formData['message'],
-    trustedProxies: ['*'],
+    trustedProxies: ['10.0.1.0/24', '2001:db8:1::/48'],
 );
 ```
+
+`'*'` trusts only the peer that connected to you (`REMOTE_ADDR`), which suits a single load balancer whose address changes. Only use it when your app accepts traffic from that load balancer alone, and the load balancer appends to `X-Forwarded-For`. If visitors can reach your app directly, `'*'` lets them pick their own IP. `'*'` also needs `REMOTE_ADDR` to be an IP address; behind a unix-socket upstream, pass `userIp` instead. Behind more than one proxy, also list every proxy in front of the one that connects to you (for example your CDN's ranges), or the SDK returns a proxy's IP.
+
+If your framework already resolved the client IP, pass it as `userIp`. It takes precedence over `trustedProxies`:
+
+```php
+// $request is your Symfony or Laravel request; $psr7Request is the PSR-7 version of it.
+$content = ContentFactory::fromRequest(
+    request: $psr7Request,
+    body: $formData['message'],
+    userIp: $request->getClientIp(),
+);
+```
+
+`userIp` also covers proxies that set a single-value header such as `CF-Connecting-IP` instead of `X-Forwarded-For`. An empty value counts as unset, so `userIp: $psr7Request->getHeaderLine('CF-Connecting-IP')` falls back to the normal lookup when the header is missing. Only trust a header like this if your app accepts traffic from that CDN alone; otherwise a visitor can set it.
 
 ## Submitting Feedback
 

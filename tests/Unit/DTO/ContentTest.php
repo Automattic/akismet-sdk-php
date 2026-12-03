@@ -16,6 +16,7 @@ use Automattic\Akismet\Exception\ValidationException;
 use Automattic\Akismet\Validator\InputValidator;
 use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\TestCase;
 
@@ -157,63 +158,52 @@ final class ContentTest extends TestCase {
 		$this->assertSame( 'gzip, deflate', $array['HTTP_ACCEPT_ENCODING'] );
 	}
 
-	public function testNormalizesEmptyStringToNullForAuthorEmail(): void {
-		$content = new Content(
-			userIp: '192.168.1.1',
-			authorEmail: '',
-		);
-
-		$this->assertNull( $content->authorEmail );
-		$this->assertArrayNotHasKey( 'comment_author_email', $content->toArray() );
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public static function optionalUrlOrEmailFieldProvider(): array {
+		return [
+			'authorEmail' => [ 'authorEmail', 'comment_author_email' ],
+			'authorUrl'   => [ 'authorUrl', 'comment_author_url' ],
+			'permalink'   => [ 'permalink', 'permalink' ],
+			'callback'    => [ 'callback', 'callback' ],
+		];
 	}
 
-	public function testNormalizesEmptyStringToNullForAuthorUrl(): void {
+	#[DataProvider( 'optionalUrlOrEmailFieldProvider' )]
+	public function testNormalizesEmptyStringToNull( string $param, string $wireKey ): void {
 		$content = new Content(
-			userIp: '192.168.1.1',
-			authorUrl: '',
+			...[
+				'userIp' => '192.168.1.1',
+				$param   => '',
+			]
 		);
 
-		$this->assertNull( $content->authorUrl );
-		$this->assertArrayNotHasKey( 'comment_author_url', $content->toArray() );
+		$this->assertNull( $content->$param );
+		$this->assertArrayNotHasKey( $wireKey, $content->toArray() );
 	}
 
-	public function testNormalizesEmptyStringToNullForPermalink(): void {
-		$content = new Content(
-			userIp: '192.168.1.1',
-			permalink: '',
-		);
-
-		$this->assertNull( $content->permalink );
-		$this->assertArrayNotHasKey( 'permalink', $content->toArray() );
+	/**
+	 * @return array<string, array{string}>
+	 */
+	public static function urlFieldProvider(): array {
+		return [
+			'authorUrl' => [ 'authorUrl' ],
+			'permalink' => [ 'permalink' ],
+			'callback'  => [ 'callback' ],
+		];
 	}
 
-	public function testNormalizesEmptyStringToNullForCallback(): void {
-		$content = new Content(
-			userIp: '192.168.1.1',
-			callback: '',
-		);
-
-		$this->assertNull( $content->callback );
-		$this->assertArrayNotHasKey( 'callback', $content->toArray() );
-	}
-
-	public function testValidatesAuthorUrl(): void {
+	#[DataProvider( 'urlFieldProvider' )]
+	public function testValidatesUrlFields( string $param ): void {
 		$this->expectException( ValidationException::class );
-		$this->expectExceptionMessage( 'authorUrl' );
+		$this->expectExceptionMessage( $param );
 
 		new Content(
-			userIp: '192.168.1.1',
-			authorUrl: 'not-a-valid-url',
-		);
-	}
-
-	public function testValidatesPermalink(): void {
-		$this->expectException( ValidationException::class );
-		$this->expectExceptionMessage( 'permalink' );
-
-		new Content(
-			userIp: '192.168.1.1',
-			permalink: 'not-a-valid-url',
+			...[
+				'userIp' => '192.168.1.1',
+				$param   => 'not-a-valid-url',
+			]
 		);
 	}
 
@@ -390,7 +380,9 @@ final class ContentTest extends TestCase {
 			blogCharset: 'UTF-8',
 			contextValues: [ 'contact-form' ],
 			classify: true,
+			callback: 'https://example.com/webhook',
 			serverVariables: [
+				'callback'           => 'https://evil.com/hook',
 				'user_ip'            => '10.0.0.1',
 				'user_agent'         => 'EvilBot',
 				'blog_lang'          => 'fr',
@@ -421,6 +413,7 @@ final class ContentTest extends TestCase {
 		$this->assertSame( 'Legit comment', $array['comment_content'] );
 		$this->assertSame( [ 'contact-form' ], $array['comment_context'] );
 		$this->assertSame( '1', $array['classify'] );
+		$this->assertSame( 'https://example.com/webhook', $array['callback'] );
 
 		// Injected reserved keys must not appear.
 		$this->assertArrayNotHasKey( 'api_key', $array );
@@ -573,6 +566,61 @@ final class ContentTest extends TestCase {
 		$this->assertArrayHasKey( 'HTTP_ACCEPT', $content->serverVariables );
 	}
 
+	/**
+	 * Credentials and IP-override headers are dropped whichever path built
+	 * the Content (fromRequest, fromArray, or the constructor).
+	 */
+	public function testServerVariablesDropCredentialsAndIpOverrideHeaders(): void {
+		$content = new Content(
+			userIp: '192.168.1.1',
+			serverVariables: [
+				'HTTP_COOKIE'                  => 'session=abc',
+				'HTTP_AUTHORIZATION'           => 'Bearer s3cret',
+				'HTTP_X_API_KEY'               => 'key',
+				'HTTP_X_ACCESS_TOKEN'          => 'token',
+				'HTTP_X_CSRF'                  => 'csrf',
+				'HTTP_X_XSRF'                  => 'xsrf',
+				'HTTP_X_SESSION_ID'            => 'sess',
+				'HTTP_X_HUB_SIGNATURE'         => 'sha1=abc',
+				'HTTP_X_CLIENT_SECRET'         => 'secret',
+				'http_x_db_password'           => 'pw',
+				'HTTP_X_BEARER'                => 'bearer',
+				'HTTP_X_CREDENTIAL'            => 'cred',
+				'HTTP_X_JWT_PAYLOAD'           => 'jwt',
+				'HTTP_X_SAML_ASSERTION'        => 'saml',
+				'HTTP_X_FORWARDED_CLIENT_CERT' => 'By=spiffe://a;Subject="CN=alice"',
+				'PHP_AUTH_PW'                  => 'hunter2',
+				'PHP_AUTH_DIGEST'              => 'username="alice"',
+				'HTTP_X_AMZN_OIDC_DATA'        => 'oidc',
+				'HTTP_X_SHOPIFY_HMAC_SHA256'   => 'hmac',
+				'HTTP_X_REAL_IP'               => '203.0.113.9',
+				'HTTP_TRUE_CLIENT_IP'          => '203.0.113.9',
+				'HTTP_AKAMAI_ORIGIN_HOP'       => '1',
+				'HTTP_X_VARNISH'               => '12345',
+				'HTTP_X_CLUSTER_CLIENT_IP'     => '203.0.113.9',
+				'HTTP_X_CLIENTIP'              => '203.0.113.9',
+				'HTTP_CLIENT_IP'               => '203.0.113.9',
+				'HTTP_SOURCE_IP'               => '203.0.113.9',
+				'HTTP_X_IP_TRAIL'              => '203.0.113.9',
+				'HTTP_FORWARDED'               => 'for=203.0.113.9',
+				'HTTP_ACCEPT'                  => 'text/html',
+				'HTTP_X_FORWARDED_FOR'         => '198.51.100.7',
+				'HTTP_CF_CONNECTING_IP'        => '198.51.100.7',
+				'POST_comment_post_ID'         => '42',
+			],
+		);
+
+		$this->assertSame(
+			[
+				'HTTP_ACCEPT'           => 'text/html',
+				'HTTP_X_FORWARDED_FOR'  => '198.51.100.7',
+				'HTTP_CF_CONNECTING_IP' => '198.51.100.7',
+				'POST_comment_post_ID'  => '42',
+			],
+			$content->serverVariables
+		);
+	}
+
 	public function testWithFeedbackValidatesCommentCheckResponse(): void {
 		$content = new Content( userIp: '192.168.1.1' );
 
@@ -598,30 +646,6 @@ final class ContentTest extends TestCase {
 
 		$this->assertNull( $content->callback );
 		$this->assertArrayNotHasKey( 'callback', $content->toArray() );
-	}
-
-	public function testValidatesCallbackUrl(): void {
-		$this->expectException( ValidationException::class );
-		$this->expectExceptionMessage( 'callback' );
-
-		new Content(
-			userIp: '192.168.1.1',
-			callback: 'not-a-valid-url',
-		);
-	}
-
-	public function testServerVariablesCannotOverrideCallback(): void {
-		$content = new Content(
-			userIp: '192.168.1.1',
-			callback: 'https://example.com/webhook',
-			serverVariables: [
-				'callback' => 'https://evil.com/hook',
-			],
-		);
-
-		$array = $content->toArray();
-
-		$this->assertSame( 'https://example.com/webhook', $array['callback'] );
 	}
 
 	public function testWithFeedbackStripsCallback(): void {

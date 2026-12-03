@@ -157,16 +157,16 @@ The SDK requires the user's IP address for spam checking. Use `ContentFactory::f
 ```php
 use Automattic\Akismet\Factory\ContentFactory;
 
-// Trust specific proxy IPs — forwarded headers are only consulted
-// when the request comes from a listed proxy
+// Trust specific proxy IPs or CIDR ranges. X-Forwarded-For is only
+// read when the request comes from a listed proxy.
 $content = ContentFactory::fromRequest(
     request: $psr7Request,
     body: $formData['message'],
-    trustedProxies: ['10.0.0.1', '10.0.0.2'],
+    trustedProxies: ['10.0.0.1', '10.0.1.0/24'],
 );
 ```
 
-The factory checks `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, and `True-Client-IP` headers — but only when the direct connection IP matches a trusted proxy. Without `trustedProxies`, only `REMOTE_ADDR` is used.
+Without `trustedProxies`, only `REMOTE_ADDR` is used. For how the client IP is chosen, `'*'`, multi-proxy setups, and single-value headers such as `CF-Connecting-IP`, see [Trusted Proxies](README.md#trusted-proxies).
 
 > **Warning**: Never trust forwarded headers unconditionally. Clients can spoof `X-Forwarded-For` and similar headers. Only list IPs of reverse proxies you control.
 

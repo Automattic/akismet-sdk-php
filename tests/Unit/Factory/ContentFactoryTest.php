@@ -16,6 +16,7 @@ use Automattic\Akismet\Exception\ValidationException;
 use Automattic\Akismet\Factory\ContentFactory;
 use Automattic\Akismet\Validator\InputValidator;
 use DateTimeImmutable;
+use GuzzleHttp\Psr7\ServerRequest;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
@@ -30,7 +31,7 @@ use Psr\Http\Message\ServerRequestInterface;
 final class ContentFactoryTest extends TestCase {
 
 	public function testFromRequestExtractsBasicInfo(): void {
-		$request = $this->createMockRequest(
+		$request = $this->createRequest(
 			serverParams: [ 'REMOTE_ADDR' => '192.168.1.100' ],
 			headers: [
 				'User-Agent' => 'Mozilla/5.0 Test Browser',
@@ -45,75 +46,152 @@ final class ContentFactoryTest extends TestCase {
 		$this->assertSame( 'https://google.com/search', $content->referrer );
 	}
 
-	public function testFromRequestExtractsForwardedIpWithTrustedProxy(): void {
-		$request = $this->createMockRequest(
+	/**
+	 * Proxies append the address that connected to them, so the visitor
+	 * controls everything left of the last trusted hop.
+	 *
+	 * @return array<string, array{string, string, array<string>, string}>
+	 */
+	public static function forwardedIpProvider(): array {
+		return [
+			'leftmost entry is spoofed'            => [ '10.0.0.1', '203.0.113.9, 198.51.100.7', [ '10.0.0.1' ], '198.51.100.7' ],
+			'IPv4 CIDR'                            => [ '10.0.0.1', '203.0.113.9, 198.51.100.7, 10.1.2.3', [ '10.0.0.0/8' ], '198.51.100.7' ],
+			'IPv4 CIDR with partial-byte prefix'   => [ '10.0.0.1', '203.0.113.9, 172.32.0.5, 172.31.0.5', [ '10.0.0.1', '172.16.0.0/12' ], '172.32.0.5' ],
+			'explicit /32'                         => [ '10.0.0.1', '198.51.100.7', [ '10.0.0.1/32' ], '198.51.100.7' ],
+			'IPv6 CIDR with unbracketed hops'      => [ '2001:db8::1', '203.0.113.9, 2001:db9::7, 2001:db8::5', [ '2001:db8::/32' ], '2001:db9::7' ],
+			'IPv6 range never matches IPv4 bytes'  => [ '2001:db8::1', '203.0.113.9, 32.1.13.184', [ '2001:db8::/32' ], '32.1.13.184' ],
+			'IPv4-mapped peer and hop'             => [ '::ffff:10.0.0.1', '::ffff:198.51.100.7', [ '10.0.0.0/8' ], '198.51.100.7' ],
+			'IPv4-mapped CIDR'                     => [ '10.0.0.200', '203.0.113.9, 10.0.1.5', [ '::ffff:10.0.0.0/120' ], '10.0.1.5' ],
+			'bare IPv6 entry is a single host'     => [ '2001:db8::1', '2001:db8::2', [ '2001:db8::1' ], '2001:db8::2' ],
+			'untrusted IPv4-mapped peer'           => [ '::ffff:192.0.2.1', '198.51.100.7', [], '192.0.2.1' ],
+			'wildcard trusts only the peer'        => [ '10.0.0.1', '203.0.113.9, 198.51.100.7', [ '*' ], '198.51.100.7' ],
+			'wildcard does not trust further hops' => [ '10.0.0.1', '198.51.100.7, 10.0.0.2', [ '*' ], '10.0.0.2' ],
+			'strips IPv4 port'                     => [ '10.0.0.1', '198.51.100.7:4711', [ '10.0.0.1' ], '198.51.100.7' ],
+			'strips bracketed IPv6 port'           => [ '10.0.0.1', '[2001:db8::7]:443', [ '10.0.0.1' ], '2001:db8::7' ],
+			'skips malformed entries'              => [ '10.0.0.1', '198.51.100.7, unknown, , 10.0.0.2', [ '10.0.0.1', '10.0.0.2' ], '198.51.100.7' ],
+			'all hops trusted returns leftmost'    => [ '10.0.0.1', '10.0.0.3, 10.0.0.2', [ '10.0.0.0/8' ], '10.0.0.3' ],
+			'untrusted peer ignores the header'    => [ '192.0.2.1', '198.51.100.7', [ '10.0.0.1' ], '192.0.2.1' ],
+			'no trusted proxies ignores header'    => [ '10.0.0.1', '198.51.100.7', [], '10.0.0.1' ],
+			'only malformed entries uses peer'     => [ '10.0.0.1', 'unknown', [ '10.0.0.1' ], '10.0.0.1' ],
+		];
+	}
+
+	/**
+	 * @param array<string> $trustedProxies
+	 */
+	#[DataProvider( 'forwardedIpProvider' )]
+	public function testFromRequestResolvesClientIpFromForwardedFor(
+		string $remoteAddr,
+		string $forwardedFor,
+		array $trustedProxies,
+		string $expected,
+	): void {
+		$request = $this->createRequest(
+			serverParams: [ 'REMOTE_ADDR' => $remoteAddr ],
+			headers: [ 'X-Forwarded-For' => $forwardedFor ],
+		);
+
+		$content = ContentFactory::fromRequest( $request, trustedProxies: $trustedProxies );
+
+		$this->assertSame( $expected, $content->userIp );
+	}
+
+	/**
+	 * These headers carry no hop chain, so a proxy that doesn't set them passes a
+	 * visitor's value straight through.
+	 */
+	public function testFromRequestIgnoresSingleValueIpHeaders(): void {
+		$request = $this->createRequest(
 			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
-			headers: [ 'X-Forwarded-For' => '203.0.113.50, 70.41.3.18, 150.172.238.178' ],
+			headers: [
+				'X-Real-IP'        => '203.0.113.9',
+				'CF-Connecting-IP' => '203.0.113.9',
+				'True-Client-IP'   => '203.0.113.9',
+			],
 		);
 
 		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '10.0.0.1' ] );
-
-		// Should use the first IP from X-Forwarded-For
-		$this->assertSame( '203.0.113.50', $content->userIp );
-	}
-
-	public function testFromRequestExtractsCloudflareIpWithTrustedProxy(): void {
-		$request = $this->createMockRequest(
-			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
-			headers: [ 'CF-Connecting-IP' => '198.51.100.25' ],
-		);
-
-		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '10.0.0.1' ] );
-
-		$this->assertSame( '198.51.100.25', $content->userIp );
-	}
-
-	public function testFromRequestExtractsXRealIpWithTrustedProxy(): void {
-		$request = $this->createMockRequest(
-			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
-			headers: [ 'X-Real-IP' => '198.51.100.50' ],
-		);
-
-		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '10.0.0.1' ] );
-
-		$this->assertSame( '198.51.100.50', $content->userIp );
-	}
-
-	public function testFromRequestExtractsTrueClientIpWithTrustedProxy(): void {
-		$request = $this->createMockRequest(
-			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
-			headers: [ 'True-Client-IP' => '203.0.113.75' ],
-		);
-
-		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '10.0.0.1' ] );
-
-		$this->assertSame( '203.0.113.75', $content->userIp );
-	}
-
-	public function testFromRequestIgnoresForwardedHeadersWithoutTrustedProxies(): void {
-		$request = $this->createMockRequest(
-			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
-			headers: [ 'X-Forwarded-For' => '203.0.113.50' ],
-		);
-
-		$content = ContentFactory::fromRequest( $request );
 
 		$this->assertSame( '10.0.0.1', $content->userIp );
 	}
 
-	public function testFromRequestTrustsForwardedHeadersWithWildcard(): void {
-		$request = $this->createMockRequest(
+	public function testFromRequestUserIpOverridesForwardedFor(): void {
+		$request = $this->createRequest(
 			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
-			headers: [ 'X-Forwarded-For' => '203.0.113.50' ],
+			headers: [ 'X-Forwarded-For' => '198.51.100.7' ],
 		);
 
-		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '*' ] );
+		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '10.0.0.1' ], userIp: '192.0.2.44' );
 
-		$this->assertSame( '203.0.113.50', $content->userIp );
+		$this->assertSame( '192.0.2.44', $content->userIp );
 	}
 
-	public function testFromRequestWithAllParameters(): void {
-		$request = $this->createMockRequest(
+	public function testFromRequestEmptyUserIpFallsBackToForwardedFor(): void {
+		$request = $this->createRequest(
+			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
+			headers: [ 'X-Forwarded-For' => '198.51.100.7' ],
+		);
+
+		$content = ContentFactory::fromRequest( $request, trustedProxies: [ '10.0.0.1' ], userIp: '' );
+
+		$this->assertSame( '198.51.100.7', $content->userIp );
+	}
+
+	/**
+	 * @return array<string, array{array<string>}>
+	 */
+	public static function missingRemoteAddrProvider(): array {
+		return [
+			'no trusted proxies' => [ [] ],
+			'wildcard'           => [ [ '*' ] ],
+		];
+	}
+
+	/**
+	 * @param array<string> $trustedProxies
+	 */
+	#[DataProvider( 'missingRemoteAddrProvider' )]
+	public function testFromRequestWithoutRemoteAddrThrows( array $trustedProxies ): void {
+		$request = $this->createRequest(
+			serverParams: [],
+			headers: [ 'X-Forwarded-For' => '198.51.100.7' ],
+		);
+
+		$this->expectException( ValidationException::class );
+
+		ContentFactory::fromRequest( $request, trustedProxies: $trustedProxies );
+	}
+
+	/**
+	 * @return array<string, array{mixed}>
+	 */
+	public static function invalidTrustedProxyProvider(): array {
+		return [
+			'not an IP'                => [ 'not-an-ip' ],
+			'IPv4 prefix > 32'         => [ '10.0.0.0/33' ],
+			'IPv6 prefix > 128'        => [ '2001:db8::/129' ],
+			'IPv4-mapped prefix < 96'  => [ '::ffff:10.0.0.0/8' ],
+			'negative prefix'          => [ '10.0.0.0/-1' ],
+			'empty prefix'             => [ '10.0.0.0/' ],
+			'non-string entry'         => [ 5 ],
+			'nested array, no warning' => [ [ '10.0.0.1' ] ],
+		];
+	}
+
+	#[DataProvider( 'invalidTrustedProxyProvider' )]
+	public function testFromRequestRejectsInvalidTrustedProxy( mixed $entry ): void {
+		$request = $this->createRequest(
+			serverParams: [ 'REMOTE_ADDR' => '10.0.0.1' ],
+			headers: [],
+		);
+
+		$this->expectException( ValidationException::class );
+
+		ContentFactory::fromRequest( $request, trustedProxies: [ $entry ] );
+	}
+
+	public function testFromRequestPassesFields(): void {
+		$request = $this->createRequest(
 			serverParams: [ 'REMOTE_ADDR' => '192.168.1.1' ],
 			headers: [ 'User-Agent' => 'Test Browser' ],
 		);
@@ -133,6 +211,11 @@ final class ContentFactoryTest extends TestCase {
 			recheckReason: 'manual review',
 			honeypotFieldName: 'website',
 			honeypotFieldValue: '',
+			callback: 'https://example.com/webhook',
+			blogLang: 'en',
+			contextValues: [ 'contact-form' ],
+			classify: true,
+			blogCharset: 'UTF-8',
 		);
 
 		$this->assertSame( 'Test message content', $content->body );
@@ -143,11 +226,17 @@ final class ContentFactoryTest extends TestCase {
 		$this->assertSame( 'https://example.com/contact', $content->permalink );
 		$this->assertSame( $date, $content->dateGmt );
 		$this->assertSame( 'guest', $content->userRole );
+		$this->assertSame( 'manual review', $content->recheckReason );
 		$this->assertSame( 'website', $content->honeypotFieldName );
+		$this->assertSame( 'https://example.com/webhook', $content->toArray()['callback'] );
+		$this->assertSame( 'en', $content->blogLang );
+		$this->assertSame( [ 'contact-form' ], $content->contextValues );
+		$this->assertTrue( $content->classify );
+		$this->assertSame( 'UTF-8', $content->blogCharset );
 	}
 
 	public function testFromRequestPassesContext(): void {
-		$request = $this->createMockRequest(
+		$request = $this->createRequest(
 			serverParams: [ 'REMOTE_ADDR' => '192.168.1.1' ],
 			headers: [],
 		);
@@ -160,92 +249,55 @@ final class ContentFactoryTest extends TestCase {
 		$this->assertSame( 'sidebar-widget', $content->context );
 	}
 
-	public function testFromRequestPassesRequestFields(): void {
-		$request = $this->createMockRequest(
-			serverParams: [ 'REMOTE_ADDR' => '192.168.1.1' ],
-			headers: [],
-		);
-
-		$content = ContentFactory::fromRequest(
-			request: $request,
-			blogLang: 'en',
-			blogCharset: 'UTF-8',
-			contextValues: [ 'contact-form' ],
-			classify: true,
-		);
-
-		$this->assertSame( 'en', $content->blogLang );
-		$this->assertSame( 'UTF-8', $content->blogCharset );
-		$this->assertSame( [ 'contact-form' ], $content->contextValues );
-		$this->assertTrue( $content->classify );
-	}
-
-	public function testFromRequestAcceptsCallbackParameter(): void {
-		$request = $this->createMockRequest(
-			[ 'REMOTE_ADDR' => '203.0.113.1' ],
-			[ 'User-Agent' => 'TestBot/1.0' ],
-		);
-
-		$content = ContentFactory::fromRequest(
-			$request,
-			callback: 'https://example.com/webhook',
-		);
-
-		$this->assertSame( 'https://example.com/webhook', $content->callback );
-		$this->assertSame( 'https://example.com/webhook', $content->toArray()['callback'] );
-	}
-
-	public function testFromRequestExtractsServerVariables(): void {
-		$request = $this->createMockRequest(
+	public function testFromRequestSendsOnlyRequestServerVariables(): void {
+		$request = $this->createRequest(
 			serverParams: [
 				'REMOTE_ADDR'          => '192.168.1.1',
 				'HTTP_ACCEPT_LANGUAGE' => 'en-US,en;q=0.9',
-				'HTTP_ACCEPT_ENCODING' => 'gzip, deflate',
+				'REQUEST_URI'          => '/contact?invite=s3cret#done',
+				'DOCUMENT_URI'         => '/index.php',
 				'SERVER_NAME'          => 'example.com',
+				'SERVER_SOFTWARE'      => 'nginx/1.25.3',
+				'DB_PASSWORD'          => 'hunter2',
+				'APP_KEY'              => 'base64:abc',
+				'PHP_AUTH_USER'        => 'admin',
+				'PHP_AUTH_PW'          => 'secret_password',
+			],
+			headers: [],
+		);
+
+		$content = ContentFactory::fromRequest( $request );
+
+		$this->assertSame(
+			[
+				'REMOTE_ADDR'          => '192.168.1.1',
+				'HTTP_ACCEPT_LANGUAGE' => 'en-US,en;q=0.9',
 				'REQUEST_URI'          => '/contact',
-				'SOME_OTHER_VAR'       => 'should be included now',
+				'DOCUMENT_URI'         => '/index.php',
 			],
-			headers: [],
+			$content->serverVariables
 		);
-
-		$content = ContentFactory::fromRequest( $request );
-
-		$this->assertArrayHasKey( 'HTTP_ACCEPT_LANGUAGE', $content->serverVariables );
-		$this->assertArrayHasKey( 'HTTP_ACCEPT_ENCODING', $content->serverVariables );
-		$this->assertArrayHasKey( 'SERVER_NAME', $content->serverVariables );
-		$this->assertArrayHasKey( 'REQUEST_URI', $content->serverVariables );
-		$this->assertArrayHasKey( 'SOME_OTHER_VAR', $content->serverVariables );
 	}
 
-	public function testFromRequestExcludesSensitiveServerVariables(): void {
-		$request = $this->createMockRequest(
+	/**
+	 * Regression test for the reproduction in AKISMET-1194.
+	 */
+	public function testFromRequestBehindProxyNeitherSpoofsIpNorLeaksSecrets(): void {
+		$request = $this->createRequest(
 			serverParams: [
-				'REMOTE_ADDR'  => '192.168.1.1',
-				'SERVER_NAME'  => 'example.com',
-				'HTTP_COOKIE'  => 'session=abc123',
-				'HTTP_COOKIE2' => 'old_cookie=xyz',
-				'PHP_AUTH_PW'  => 'secret_password',
+				'REMOTE_ADDR'          => '10.0.0.1',
+				'HTTP_X_FORWARDED_FOR' => '203.0.113.9, 198.51.100.7',
+				'HTTP_AUTHORIZATION'   => 'Bearer s3cret',
+				'DB_PASSWORD'          => 'hunter2',
 			],
-			headers: [],
+			headers: [ 'X-Forwarded-For' => '203.0.113.9, 198.51.100.7' ],
 		);
 
-		$content = ContentFactory::fromRequest( $request );
+		$array = ContentFactory::fromRequest( $request, body: 'hi', trustedProxies: [ '10.0.0.1' ] )->toArray();
 
-		$this->assertArrayHasKey( 'SERVER_NAME', $content->serverVariables );
-		$this->assertArrayNotHasKey( 'HTTP_COOKIE', $content->serverVariables );
-		$this->assertArrayNotHasKey( 'HTTP_COOKIE2', $content->serverVariables );
-		$this->assertArrayNotHasKey( 'PHP_AUTH_PW', $content->serverVariables );
-	}
-
-	public function testFromRequestWithMissingIpThrowsValidationException(): void {
-		$request = $this->createMockRequest(
-			serverParams: [],
-			headers: [],
-		);
-
-		$this->expectException( ValidationException::class );
-
-		ContentFactory::fromRequest( $request );
+		$this->assertSame( '198.51.100.7', $array['user_ip'] );
+		$this->assertArrayNotHasKey( 'HTTP_AUTHORIZATION', $array );
+		$this->assertArrayNotHasKey( 'DB_PASSWORD', $array );
 	}
 
 	public function testFromArrayWithCamelCaseKeys(): void {
@@ -288,49 +340,74 @@ final class ContentFactoryTest extends TestCase {
 		$this->assertSame( 'https://jane.example.com', $content->authorUrl );
 	}
 
-	public function testFromArrayWithLegacyContentKey(): void {
-		$data = [
-			'userIp'  => '192.168.1.1',
-			'content' => 'Legacy content value',
+	/**
+	 * Key aliases and precedence: each row adds keys to a minimal array and
+	 * checks one property.
+	 *
+	 * @return array<string, array{array<string, mixed>, string, mixed}>
+	 */
+	public static function fromArrayKeyProvider(): array {
+		return [
+			'legacy content key'            => [ [ 'content' => 'Legacy' ], 'body', 'Legacy' ],
+			'comment_content key'           => [ [ 'comment_content' => 'Wire' ], 'body', 'Wire' ],
+			'body beats content'            => [
+				[
+					'body'    => 'New',
+					'content' => 'Legacy',
+				],
+				'body',
+				'New',
+			],
+			'content beats comment_content' => [
+				[
+					'content'         => 'Legacy',
+					'comment_content' => 'Wire',
+				],
+				'body',
+				'Legacy',
+			],
+			'non-string body falls through' => [
+				[
+					'body'            => 12345,
+					'comment_content' => 'Fallback',
+				],
+				'body',
+				'Fallback',
+			],
+			'context key'                   => [ [ 'context' => 'footer-form' ], 'context', 'footer-form' ],
+			'comment_context key'           => [ [ 'comment_context' => 'footer-form' ], 'context', 'footer-form' ],
+			'custom type string'            => [ [ 'type' => 'custom-type-not-in-enum' ], 'type', 'custom-type-not-in-enum' ],
+			'enum type'                     => [ [ 'type' => ContentType::Signup ], 'type', ContentType::Signup ],
+			'comment_type key'              => [ [ 'comment_type' => 'contact-form' ], 'type', ContentType::ContactForm ],
+			'type beats comment_type'       => [
+				[
+					'type'         => 'forum-post',
+					'comment_type' => 'contact-form',
+				],
+				'type',
+				ContentType::ForumPost,
+			],
+			'honeypot_field_value key'      => [
+				[
+					'honeypotFieldName'    => 'website_url',
+					'honeypot_field_value' => 'bot-input',
+				],
+				'honeypotFieldValue',
+				'bot-input',
+			],
+			'empty date is null'            => [ [ 'dateGmt' => '' ], 'dateGmt', null ],
+			'non-string date is null'       => [ [ 'dateGmt' => 42 ], 'dateGmt', null ],
 		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'Legacy content value', $content->body );
 	}
 
-	public function testFromArrayBodyKeyTakesPrecedenceOverContentKey(): void {
-		$data = [
-			'userIp'  => '192.168.1.1',
-			'body'    => 'New body value',
-			'content' => 'Legacy content value',
-		];
+	/**
+	 * @param array<string, mixed> $data
+	 */
+	#[DataProvider( 'fromArrayKeyProvider' )]
+	public function testFromArrayReadsKey( array $data, string $property, mixed $expected ): void {
+		$content = ContentFactory::fromArray( [ 'userIp' => '192.168.1.1' ] + $data );
 
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'New body value', $content->body );
-	}
-
-	public function testFromArrayReadsContext(): void {
-		$data = [
-			'userIp'  => '192.168.1.1',
-			'context' => 'footer-form',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'footer-form', $content->context );
-	}
-
-	public function testFromArrayReadsCommentContextKey(): void {
-		$data = [
-			'user_ip'         => '192.168.1.1',
-			'comment_context' => 'footer-form',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'footer-form', $content->context );
+		$this->assertSame( $expected, $content->$property );
 	}
 
 	public function testFromArrayReadsRequestFields(): void {
@@ -461,51 +538,6 @@ final class ContentFactoryTest extends TestCase {
 		$this->assertSame( CheckResponse::Ham, $snakeCase->commentCheckResponse );
 	}
 
-	public function testFromArrayWithCustomContentType(): void {
-		$data = [
-			'userIp' => '192.168.1.1',
-			'type'   => 'custom-type-not-in-enum',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'custom-type-not-in-enum', $content->type );
-	}
-
-	public function testFromArrayWithWireFormatCommentTypeKey(): void {
-		$data = [
-			'userIp'       => '192.168.1.1',
-			'comment_type' => 'contact-form',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( ContentType::ContactForm, $content->type );
-	}
-
-	public function testFromArrayTypeKeyTakesPrecedenceOverCommentTypeKey(): void {
-		$data = [
-			'userIp'       => '192.168.1.1',
-			'type'         => 'forum-post',
-			'comment_type' => 'contact-form',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( ContentType::ForumPost, $content->type );
-	}
-
-	public function testFromArrayWithEnumContentType(): void {
-		$data = [
-			'userIp' => '192.168.1.1',
-			'type'   => ContentType::Signup,
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( ContentType::Signup, $content->type );
-	}
-
 	public function testFromArrayAcceptsIso8601DateStrings(): void {
 		$data = [
 			'userIp'          => '192.168.1.1',
@@ -531,110 +563,6 @@ final class ContentFactoryTest extends TestCase {
 				'dateGmt' => 'not-a-date',
 			]
 		);
-	}
-
-	public function testFromArrayRoundTripsDateCorrectly(): void {
-		$date         = new DateTimeImmutable( '2024-06-15T12:00:00+00:00' );
-		$postModified = new DateTimeImmutable( '2024-06-10T08:30:00+00:00' );
-
-		$original = new Content(
-			userIp: '192.168.1.1',
-			dateGmt: $date,
-			postModifiedGmt: $postModified,
-		);
-
-		$array         = $original->toArray();
-		$reconstructed = ContentFactory::fromArray( $array );
-
-		$this->assertNotNull( $reconstructed->dateGmt );
-		$this->assertSame( $date->format( 'c' ), $reconstructed->dateGmt->format( 'c' ) );
-		$this->assertNotNull( $reconstructed->postModifiedGmt );
-		$this->assertSame( $postModified->format( 'c' ), $reconstructed->postModifiedGmt->format( 'c' ) );
-	}
-
-	public function testFromArrayRoundTripsHoneypotCorrectly(): void {
-		$original = new Content(
-			userIp: '192.168.1.1',
-			honeypotFieldName: 'website_url',
-			honeypotFieldValue: 'sneaky-bot-value',
-		);
-
-		$array         = $original->toArray();
-		$reconstructed = ContentFactory::fromArray( $array );
-
-		$this->assertSame( 'website_url', $reconstructed->honeypotFieldName );
-		$this->assertSame( 'sneaky-bot-value', $reconstructed->honeypotFieldValue );
-	}
-
-	public function testFromArrayReadsHoneypotValueFromSnakeCaseKey(): void {
-		$data = [
-			'userIp'               => '192.168.1.1',
-			'honeypotFieldName'    => 'website_url',
-			'honeypot_field_value' => 'bot-input',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'website_url', $content->honeypotFieldName );
-		$this->assertSame( 'bot-input', $content->honeypotFieldValue );
-	}
-
-	public function testFromArrayReturnsNullForEmptyStringDate(): void {
-		$content = ContentFactory::fromArray(
-			[
-				'userIp'  => '192.168.1.1',
-				'dateGmt' => '',
-			]
-		);
-
-		$this->assertNull( $content->dateGmt );
-	}
-
-	public function testFromArrayReturnsNullForNonStringDate(): void {
-		$content = ContentFactory::fromArray(
-			[
-				'userIp'  => '192.168.1.1',
-				'dateGmt' => 42,
-			]
-		);
-
-		$this->assertNull( $content->dateGmt );
-	}
-
-	public function testFromArrayWithOnlyCommentContentKey(): void {
-		$data = [
-			'userIp'          => '192.168.1.1',
-			'comment_content' => 'Wire format only',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'Wire format only', $content->body );
-	}
-
-	public function testFromArrayContentKeyTakesPrecedenceOverCommentContentKey(): void {
-		$data = [
-			'userIp'          => '192.168.1.1',
-			'content'         => 'Legacy content key',
-			'comment_content' => 'Wire format key',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		$this->assertSame( 'Legacy content key', $content->body );
-	}
-
-	public function testFromArrayNonStringBodyFallsThrough(): void {
-		$data = [
-			'userIp'          => '192.168.1.1',
-			'body'            => 12345,
-			'comment_content' => 'Fallback text',
-		];
-
-		$content = ContentFactory::fromArray( $data );
-
-		// Non-string body is discarded by getString(), falls through to comment_content.
-		$this->assertSame( 'Fallback text', $content->body );
 	}
 
 	public function testFromArrayRoundTripsAllFields(): void {
@@ -699,30 +627,10 @@ final class ContentFactoryTest extends TestCase {
 	}
 
 	/**
-	 * Create a mock ServerRequestInterface.
-	 *
 	 * @param array<string, mixed>  $serverParams Server parameters.
 	 * @param array<string, string> $headers      HTTP headers.
 	 */
-	private function createMockRequest( array $serverParams, array $headers ): ServerRequestInterface {
-		$request = $this->createMock( ServerRequestInterface::class );
-
-		$request->method( 'getServerParams' )
-			->willReturn( $serverParams );
-
-		$request->method( 'getHeaderLine' )
-			->willReturnCallback(
-				function ( string $name ) use ( $headers ): string {
-					// Headers are case-insensitive
-					foreach ( $headers as $key => $value ) {
-						if ( strcasecmp( $key, $name ) === 0 ) {
-							return $value;
-						}
-					}
-					return '';
-				}
-			);
-
-		return $request;
+	private function createRequest( array $serverParams, array $headers ): ServerRequestInterface {
+		return new ServerRequest( 'POST', '/', $headers, null, '1.1', $serverParams );
 	}
 }

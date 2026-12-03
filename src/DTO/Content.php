@@ -54,6 +54,41 @@ final class Content {
 	];
 
 	/**
+	 * Headers the API may read as the client IP. The SDK resolves user_ip itself,
+	 * so forwarding these would let a visitor override it.
+	 *
+	 * @var array<string, true>
+	 */
+	private const IP_OVERRIDE_SERVER_VARIABLES = [
+		'HTTP_X_REAL_IP'           => true,
+		'HTTP_TRUE_CLIENT_IP'      => true,
+		'HTTP_AKAMAI_ORIGIN_HOP'   => true,
+		'HTTP_X_VARNISH'           => true,
+		'HTTP_X_CLUSTER_CLIENT_IP' => true,
+		'HTTP_X_CLIENTIP'          => true,
+		'HTTP_CLIENT_IP'           => true,
+		'HTTP_SOURCE_IP'           => true,
+		'HTTP_X_IP_TRAIL'          => true,
+		'HTTP_FORWARDED'           => true,
+	];
+
+	/**
+	 * Non-HTTP server variables that hold a credential.
+	 *
+	 * @var array<string, true>
+	 */
+	private const CREDENTIAL_SERVER_VARIABLES = [
+		'PHP_AUTH_PW'     => true,
+		'PHP_AUTH_DIGEST' => true,
+	];
+
+	/**
+	 * HTTP_* headers whose name suggests they carry a credential. They carry no
+	 * spam signal, so dropping a harmless match costs nothing.
+	 */
+	private const CREDENTIAL_HEADER_PATTERN = '/COOKIE|AUTH|TOKEN|SECRET|KEY|PASSWORD|SESSION|CSRF|XSRF|SIGNATURE|BEARER|CREDENTIAL|JWT|ASSERTION|OIDC|HMAC|CERT/';
+
+	/**
 	 * Wire keys valid only on /comment-check. Stripped from feedback submissions
 	 * by toFeedbackArray().
 	 *
@@ -102,7 +137,8 @@ final class Content {
 	public readonly array $contextValues;
 
 	/**
-	 * Additional server variables with reserved keys and honeypot collisions filtered out.
+	 * Additional server variables with reserved keys, honeypot collisions, credential
+	 * headers, and IP-override headers filtered out.
 	 *
 	 * @var array<string, string>
 	 */
@@ -136,8 +172,9 @@ final class Content {
 	 * @param CheckResponse|string|null $commentCheckResponse  The original comment-check result ('true' or 'false').
 	 * @param string|null             $callback                Webhook URL for verdict update callbacks.
 	 * @param array<string, string>   $serverVariables         Additional server variables to include. Keys matching
-	 *                                                          RESERVED_KEYS and the honeypot field name are filtered
-	 *                                                          out at construction time.
+	 *                                                          RESERVED_KEYS, the honeypot field name, credential
+	 *                                                          headers, and headers the API may read as the client IP
+	 *                                                          are filtered out at construction time.
 	 * @param string|null             $blogLang                Languages in use on the site (for example, "en, fr_ca").
 	 * @param array<int, mixed>       $contextValues           Context values to send as repeated comment_context[] fields. Must contain non-empty strings; anything else throws ValidationException.
 	 * @param bool                    $classify                Request extended classification metadata from the API.
@@ -217,24 +254,19 @@ final class Content {
 			throw ValidationException::invalidValue( 'context', 'cannot set both context and contextValues' );
 		}
 
-		// Filter reserved keys and honeypot field name collisions at construction time.
 		$this->serverVariables = self::filterServerVariables( $serverVariables, $this->honeypotFieldName );
 	}
 
 	/**
 	 * Create a copy with feedback fields set for submit-spam/submit-ham requests.
-	 *
-	 * Note: callback is intentionally omitted — webhook callbacks are only
-	 * relevant for comment-check requests, not feedback submissions.
+	 * callback and classify are left out on purpose: they only apply to comment-check.
 	 *
 	 * @param string                  $reporter              Who reported the content (e.g., current user name).
 	 * @param CheckResponse|string    $commentCheckResponse  The original comment-check result.
-	 * @return self New Content with feedback fields set and callback cleared.
+	 * @return self New Content with feedback fields set, and callback and classify cleared.
 	 * @throws ValidationException If commentCheckResponse is an invalid string.
 	 */
 	public function withFeedback( string $reporter, CheckResponse|string $commentCheckResponse ): self {
-		// Note: serverVariables are already filtered, but the constructor will
-		// harmlessly re-filter them since readonly properties prevent bypass.
 		return new self(
 			userIp: $this->userIp,
 			userAgent: $this->userAgent,
@@ -265,8 +297,8 @@ final class Content {
 	/**
 	 * Convert to array for API request.
 	 *
-	 * Server variables have already been filtered at construction time
-	 * to exclude RESERVED_KEYS and honeypot field name collisions.
+	 * Server variables have already been filtered at construction time;
+	 * see filterServerVariables().
 	 *
 	 * @return array<string, string|array<int, string>>
 	 */
@@ -456,7 +488,22 @@ final class Content {
 	}
 
 	/**
-	 * Filter server variables that would collide with SDK-managed request fields.
+	 * Whether a server variable is a credential header or one the API may read
+	 * as the client IP.
+	 *
+	 * @param string $key Server variable name.
+	 */
+	private static function isSensitiveServerVariable( string $key ): bool {
+		$key = strtoupper( $key );
+
+		return isset( self::IP_OVERRIDE_SERVER_VARIABLES[ $key ] )
+			|| isset( self::CREDENTIAL_SERVER_VARIABLES[ $key ] )
+			|| ( str_starts_with( $key, 'HTTP_' ) && preg_match( self::CREDENTIAL_HEADER_PATTERN, $key ) === 1 );
+	}
+
+	/**
+	 * Filter server variables that would collide with SDK-managed request fields,
+	 * carry credentials, or override the client IP.
 	 * Non-string values throw ValidationException — the wire form encoding only
 	 * accepts strings.
 	 *
@@ -475,6 +522,9 @@ final class Content {
 				continue;
 			}
 			if ( $honeypotFieldName !== null && $key === $honeypotFieldName ) {
+				continue;
+			}
+			if ( self::isSensitiveServerVariable( $key ) ) {
 				continue;
 			}
 			if ( ! is_string( $value ) ) {
