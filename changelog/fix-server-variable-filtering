@@ -1,4 +1,0 @@
-Significance: minor
-Type: security
-
-`ContentFactory::fromRequest()` now sends only `HTTP_*` headers plus `REMOTE_ADDR`, `REQUEST_URI` (without its query string), and `DOCUMENT_URI`, so environment values such as database passwords stay out of requests. `Content` drops credential headers and headers the API may read as the client IP, whether it's built by `fromRequest()`, `fromArray()`, or directly.

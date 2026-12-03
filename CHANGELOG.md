@@ -1,3 +1,16 @@
+## 1.6.0 - 2026-12-03
+### Security
+- `ContentFactory::fromRequest()` now takes the client IP from the rightmost `X-Forwarded-For` entry that isn't a trusted proxy, not the leftmost one a visitor controls. `'*'` now trusts only the connecting peer, `X-Real-IP`, `CF-Connecting-IP`, and `True-Client-IP` are no longer read (pass `userIp` instead), and invalid `trustedProxies` entries throw `ValidationException`. See "Trusted Proxies" in the README for multi-proxy and unix-socket setups.
+- `ContentFactory::fromRequest()` now sends only `HTTP_*` headers plus `REMOTE_ADDR`, `REQUEST_URI` (without its query string), and `DOCUMENT_URI`, so environment values such as database passwords stay out of requests. `Content` drops credential headers and headers the API may read as the client IP, whether it's built by `fromRequest()`, `fromArray()`, or directly.
+
+### Added
+- `userIp` parameter on `ContentFactory::fromRequest()` for a client IP your framework already resolved, and CIDR range support in `trustedProxies`. An empty `userIp` falls back to the normal lookup.
+
+### Improved
+- `ContentFactory::fromRequest()` normalizes the client IP it returns: ports are stripped, and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) become plain IPv4, including when the IP comes from `REMOTE_ADDR`.
+- README "Trusted Proxies" and `SECURITY.md` describe the new proxy rules, the limits of `'*'`, and when to pass `userIp`.
+- `shivammathur/setup-php` GitHub Action updated to 2.37.2.
+
 ## 1.5.0 - 2026-06-10
 ### Added
 - `blogLang`, `blogCharset`, `contextValues`, and `classify` properties on `Content` for richer comment-check submissions, with matching support in `ContentFactory::fromRequest()` and `ContentFactory::fromArray()`. `comment_context[]` is encoded as repeated form parameters.
