@@ -9,7 +9,7 @@
 ### Improved
 - `ContentFactory::fromRequest()` normalizes the client IP it returns: ports are stripped, and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) become plain IPv4, including when the IP comes from `REMOTE_ADDR`.
 - README "Trusted Proxies" and `SECURITY.md` describe the new proxy rules, the limits of `'*'`, and when to pass `userIp`.
-- `shivammathur/setup-php` GitHub Action updated to 2.37.2.
+- GitHub Actions updated: `actions/checkout` to v7, `actions/cache` to v6, and `shivammathur/setup-php` to 2.37.2.
 
 ## 1.5.0 - 2026-06-10
 ### Added
