@@ -1,15 +1,18 @@
 ## 1.6.0 - 2026-12-03
 ### Security
-- `ContentFactory::fromRequest()` now takes the client IP from the rightmost `X-Forwarded-For` entry that isn't a trusted proxy, not the leftmost one a visitor controls. `'*'` now trusts only the connecting peer, `X-Real-IP`, `CF-Connecting-IP`, and `True-Client-IP` are no longer read (pass `userIp` instead), and invalid `trustedProxies` entries throw `ValidationException`. See "Trusted Proxies" in the README for multi-proxy and unix-socket setups.
-- `ContentFactory::fromRequest()` now sends only `HTTP_*` headers plus `REMOTE_ADDR`, `REQUEST_URI` (without its query string), and `DOCUMENT_URI`, so environment values such as database passwords stay out of requests. `Content` drops credential headers and headers the API may read as the client IP, whether it's built by `fromRequest()`, `fromArray()`, or directly.
+- `ContentFactory::fromRequest()` now walks `X-Forwarded-For` from the right and uses the first address that isn't one of your `trustedProxies`. Before, it took the leftmost entry, which a visitor can set to any IP.
+- `ContentFactory::fromRequest()` now sends only request headers plus `REMOTE_ADDR`, `REQUEST_URI` (without its query string) and `DOCUMENT_URI`. Environment values your framework loads into `$_SERVER`, such as database passwords, stay out of the request.
+- `Content` drops authorization, cookie, token and similar credential headers, plus headers that could override the client IP, however you build it.
 
 ### Added
-- `userIp` parameter on `ContentFactory::fromRequest()` for a client IP your framework already resolved, and CIDR range support in `trustedProxies`. An empty `userIp` falls back to the normal lookup.
+- `userIp` parameter on `ContentFactory::fromRequest()` for a client IP your framework already resolved, such as `$request->getClientIp()`.
+- CIDR ranges in `trustedProxies`, such as `10.0.1.0/24`.
 
-### Improved
-- `ContentFactory::fromRequest()` normalizes the client IP it returns: ports are stripped, and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) become plain IPv4, including when the IP comes from `REMOTE_ADDR`.
-- README "Trusted Proxies" and `SECURITY.md` describe the new proxy rules, the limits of `'*'`, and when to pass `userIp`.
-- GitHub Actions updated: `actions/checkout` to v7, `actions/cache` to v6, and `shivammathur/setup-php` to 2.37.2.
+### Changed
+- `'*'` in `trustedProxies` now trusts only the proxy that connects to you, and needs `REMOTE_ADDR` to be an IP address. Behind more than one proxy, also list the ones in front of it. Behind a unix-socket upstream, pass `userIp`.
+- `fromRequest()` ignores `X-Real-IP`, `CF-Connecting-IP` and `True-Client-IP`. If your proxy sets one of these instead of `X-Forwarded-For`, pass its value as `userIp`.
+- Invalid `trustedProxies` entries now throw `ValidationException`.
+- `fromRequest()` returns the client IP without a port, and converts IPv4-mapped addresses (`::ffff:a.b.c.d`) to plain IPv4.
 
 ## 1.5.0 - 2026-06-10
 ### Added
