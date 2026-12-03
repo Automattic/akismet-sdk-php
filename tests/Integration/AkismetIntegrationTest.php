@@ -16,6 +16,8 @@ use Automattic\Akismet\Akismet;
 use Automattic\Akismet\DTO\Content;
 use Automattic\Akismet\Enum\ContentType;
 use Automattic\Akismet\Exception\InvalidApiKeyException;
+use Automattic\Akismet\Factory\ContentFactory;
+use GuzzleHttp\Psr7\ServerRequest;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -251,6 +253,51 @@ final class AkismetIntegrationTest extends TestCase {
 
 		// Legitimate signup with normal email should not be flagged.
 		$this->assertFalse( $result->isSpam(), 'Legitimate signup should not be spam' );
+	}
+
+	// =========================================================================
+	// Content Check Tests - From a PSR-7 Request
+	// =========================================================================
+
+	/**
+	 * A request behind a trusted proxy, carrying a spoofed X-Forwarded-For
+	 * entry and secrets in $_SERVER, still reaches the API as a valid check.
+	 */
+	public function testCheckFromRequestBehindTrustedProxy(): void {
+		$request = new ServerRequest(
+			'POST',
+			'https://example.com/contact?invite=s3cret',
+			[
+				'User-Agent'      => 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+				'Referer'         => 'https://example.com/contact',
+				'X-Forwarded-For' => '203.0.113.9, 198.51.100.7',
+			],
+			null,
+			'1.1',
+			[
+				'REMOTE_ADDR'          => '10.0.0.1',
+				'REQUEST_URI'          => '/contact?invite=s3cret',
+				'HTTP_ACCEPT_LANGUAGE' => 'en-US,en;q=0.9',
+				'HTTP_X_FORWARDED_FOR' => '203.0.113.9, 198.51.100.7',
+				'HTTP_AUTHORIZATION'   => 'Bearer s3cret',
+				'DB_PASSWORD'          => 'hunter2',
+			],
+		);
+
+		$content = ContentFactory::fromRequest(
+			request: $request,
+			body: 'This comment comes through a reverse proxy.',
+			authorName: 'akismet-guaranteed-spam',
+			authorEmail: 'test@example.com',
+			type: ContentType::ContactForm,
+			trustedProxies: [ '10.0.0.0/8' ],
+		);
+
+		$this->assertSame( '198.51.100.7', $content->userIp );
+
+		$result = $this->akismet->check( $content );
+
+		$this->assertTrue( $result->isSpam(), 'Guaranteed spam author built from a request should be flagged' );
 	}
 
 	// =========================================================================

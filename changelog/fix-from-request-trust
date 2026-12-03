@@ -1,0 +1,4 @@
+Significance: minor
+Type: security
+
+`ContentFactory::fromRequest()` now takes the client IP from the rightmost `X-Forwarded-For` entry that isn't a trusted proxy, not the leftmost one a visitor controls. `'*'` now trusts only the connecting peer, `X-Real-IP`, `CF-Connecting-IP`, and `True-Client-IP` are no longer read (pass `userIp` instead), and invalid `trustedProxies` entries throw `ValidationException`. See "Trusted Proxies" in the README for multi-proxy and unix-socket setups.
