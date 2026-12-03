@@ -1,4 +1,0 @@
-Significance: minor
-Type: added
-
-`userIp` parameter on `ContentFactory::fromRequest()` for a client IP your framework already resolved, and CIDR range support in `trustedProxies`.

@@ -1,3 +1,19 @@
+## 1.6.0 - 2026-12-03
+### Security
+- `ContentFactory::fromRequest()` now walks `X-Forwarded-For` from the right and uses the first address that isn't one of your `trustedProxies`. Before, it took the leftmost entry, which a visitor can set to any IP.
+- `ContentFactory::fromRequest()` now sends only request headers plus `REMOTE_ADDR`, `REQUEST_URI` (without its query string) and `DOCUMENT_URI`. Environment values your framework loads into `$_SERVER`, such as database passwords, stay out of the request.
+- `Content` drops authorization, cookie, token and similar credential headers, plus headers that could override the client IP, however you build it.
+
+### Added
+- `userIp` parameter on `ContentFactory::fromRequest()` for a client IP your framework already resolved, such as `$request->getClientIp()`.
+- CIDR ranges in `trustedProxies`, such as `10.0.1.0/24`.
+
+### Changed
+- `'*'` in `trustedProxies` now trusts only the proxy that connects to you, and needs `REMOTE_ADDR` to be an IP address. Behind more than one proxy, also list the ones in front of it. Behind a unix-socket upstream, pass `userIp`.
+- `fromRequest()` ignores `X-Real-IP`, `CF-Connecting-IP` and `True-Client-IP`. If your proxy sets one of these instead of `X-Forwarded-For`, pass its value as `userIp`.
+- Invalid `trustedProxies` entries now throw `ValidationException`.
+- `fromRequest()` returns the client IP without a port, and converts IPv4-mapped addresses (`::ffff:a.b.c.d`) to plain IPv4.
+
 ## 1.5.0 - 2026-06-10
 ### Added
 - `blogLang`, `blogCharset`, `contextValues`, and `classify` properties on `Content` for richer comment-check submissions, with matching support in `ContentFactory::fromRequest()` and `ContentFactory::fromArray()`. `comment_context[]` is encoded as repeated form parameters.
